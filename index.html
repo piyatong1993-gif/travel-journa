@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="th"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f7c8c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<title>สมุดเดินทางรอบโลก</title>
+<link rel="stylesheet" href="lib/maplibre-gl.css">
+<style>
+:root{--bg:#fdf7f0;--card:#fff;--ink:#2d3142;--main:#0f7c8c;--accent:#d9573b;--line:#e4dcd2}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#15202b;--card:#1f2d3a;--ink:#f1ede6;--main:#16808f;--accent:#c4492f;--line:#344657}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font-family:"Mitr","Sukhumvit Set","Noto Sans Thai",system-ui,sans-serif;padding:10px}
+main{max-width:720px;margin:auto}
+h1{font-size:1.3rem;margin-bottom:6px}
+#map{height:48vh;min-height:280px;border-radius:18px;border:1px solid var(--line);background:var(--card)}
+.note{font-size:.85rem;margin:6px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+button,.btn{font:inherit;border:0;border-radius:12px;padding:9px 14px;background:var(--main);color:#fff;cursor:pointer}
+button.alt{background:var(--accent)}
+button[aria-pressed=false]{background:var(--card);color:var(--ink);border:1px solid var(--line)}
+input,textarea{font:inherit;font-size:16px;width:100%;padding:9px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+input[type=checkbox]{width:auto;margin-right:6px}
+label{display:block;margin:8px 0 3px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:12px;margin:10px 0}
+.card h3{font-size:1.05rem}.card small{opacity:.75}
+.card p{white-space:pre-wrap;margin:6px 0;overflow-wrap:anywhere}
+.photos{display:flex;gap:6px;overflow-x:auto;margin:6px 0}
+.photos figure{position:relative;flex:none}
+.photos img{height:110px;border-radius:10px;display:block;cursor:pointer}
+.photos figure button{position:absolute;top:3px;right:3px;padding:0 8px;background:#000a}
+dialog{width:min(94vw,460px);max-height:92vh;margin:auto;border:0;border-radius:18px;padding:16px;background:var(--bg);color:var(--ink)}
+dialog::backdrop{background:#0009}
+#view img{max-width:100%;max-height:80vh;display:block;margin:auto}
+</style></head><body><main>
+<h1>🌍 สมุดเดินทางรอบโลก</h1>
+<div id="map"></div>
+<p class="note" id="status" role="status">แตะบนแผนที่เพื่อปักหมุดสถานที่</p>
+<div class="row" id="stats"></div>
+<div class="row"><button id="add">＋ เพิ่มบันทึก</button></div>
+<div class="row" id="tabs"><button data-f="all" aria-pressed="true">ทั้งหมด</button><button data-f="been" aria-pressed="false">ไปมาแล้ว</button><button data-f="wish" aria-pressed="false">อยากไป</button></div>
+<input id="search" placeholder="🔍 ค้นหาสถานที่ ประเทศ หรือข้อความ" aria-label="ค้นหา">
+<div id="list"></div>
+<div class="row"><button id="export">⬇️ สำรองข้อมูล</button><label class="btn" style="margin:0">⬆️ กู้คืน<input type="file" id="import" accept=".json,application/json" hidden></label></div>
+</main>
+<dialog id="form">
+ <label for="place">ชื่อสถานที่</label><input id="place">
+ <label for="country">ประเทศ</label><input id="country">
+ <label for="date">วันที่</label><input id="date" type="date">
+ <label><input type="checkbox" id="wish">ยังไม่ได้ไป (อยากไป)</label>
+ <label for="feel">💭 ความประทับใจ ความคิด ความรู้สึก</label><textarea id="feel" rows="4"></textarea>
+ <label for="tips">🍜 ร้านเด็ด เคล็ดลับ</label><textarea id="tips" rows="2"></textarea>
+ <label for="cost">💰 ค่าใช้จ่าย (บาท)</label><input id="cost" type="number" min="0" inputmode="decimal">
+ <label for="files">📷 รูปภาพ (ไม่เกิน 10 รูป)</label><input id="files" type="file" accept="image/*" multiple>
+ <div class="photos" id="previews"></div>
+ <p class="note" id="formMsg" role="alert"></p>
+ <div class="row"><button id="save">บันทึก</button><button id="cancel" class="alt">ยกเลิก</button></div>
+</dialog>
+<dialog id="view"><img alt="รูปจากทริป"><div class="row"><button>ปิด</button></div></dialog>
+<script src="lib/maplibre-gl.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const say=t=>$('status').textContent=t;
+let trips=[],editing=null,point=null,photos=[],filter='all',map=null,markers=[],canSave=true;
+
+// Storage: the preview's own store when it exists, otherwise this browser's database
+let dbp;
+const db=()=>dbp=dbp||new Promise((ok,no)=>{const r=indexedDB.open('travel-journal',1);r.onupgradeneeded=()=>r.result.createObjectStore('trips',{keyPath:'id'});r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const tx=async(mode,fn)=>{const d=await db();return new Promise((ok,no)=>{const t=d.transaction('trips',mode),r=fn(t.objectStore('trips'));t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)})};
+const store={
+ async all(){
+  if(!window.storage)return tx('readonly',s=>s.getAll());
+  const found=await window.storage.list('trip:',false),out=[];
+  for(const k of found?found.keys:[])out.push(JSON.parse((await window.storage.get(k,false)).value));
+  return out;
+ },
+ async put(t){
+  if(!window.storage)return tx('readwrite',s=>s.put(t));
+  if(!await window.storage.set('trip:'+t.id,JSON.stringify(t),false))throw new Error('save failed');
+ },
+ async del(id){return window.storage?window.storage.delete('trip:'+id,false):tx('readwrite',s=>s.delete(id))}
+};
+
+function initMap(){
+ try{
+  map=new maplibregl.Map({container:'map',style:'https://tiles.openfreemap.org/styles/liberty',center:[100.5,13.7],zoom:1.5});
+  map.addControl(new maplibregl.NavigationControl());
+  map.on('click',e=>open(null,[e.lngLat.lng,e.lngLat.lat]));
+  let loaded=false;map.on('load',()=>loaded=true);
+  setTimeout(()=>{if(!loaded)say('แผนที่ยังไม่ขึ้น ตรวจอินเทอร์เน็ต หรือเปิดไฟล์ใน Chrome/Safari')},9000);
+ }catch(e){map=null;say('เครื่องนี้แสดงแผนที่ไม่ได้ แต่ยังจดบันทึกได้')}
+}
+function el(tag,text,parent){const n=document.createElement(tag);if(text!=null)n.textContent=text;parent&&parent.appendChild(n);return n}
+function zoomPhoto(src){$('view').querySelector('img').src=src;$('view').showModal()}
+function render(){
+ const q=$('search').value.trim().toLowerCase();
+ const shown=trips.filter(t=>(filter==='all'||(filter==='wish')===t.wish)&&[t.place,t.country,t.feel,t.tips].join(' ').toLowerCase().includes(q)).sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+ const been=trips.filter(t=>!t.wish);
+ const countries=new Set(been.map(t=>t.country.trim().toLowerCase()).filter(Boolean)).size;
+ $('stats').textContent=`✈️ ไปแล้ว ${been.length} ที่ · 🏳️ ${countries} ประเทศ · 💰 ${been.reduce((s,t)=>s+(+t.cost||0),0).toLocaleString()} บาท`;
+ markers.forEach(m=>m.remove());markers=[];
+ if(map)for(const t of shown){
+  if(!t.point)continue;
+  const m=new maplibregl.Marker({color:t.wish?'#8a5cd6':'#d9573b'}).setLngLat(t.point).addTo(map);
+  m.getElement().addEventListener('click',e=>{e.stopPropagation();open(t)});markers.push(m);
+ }
+ const list=$('list');list.textContent='';
+ if(!shown.length)el('p','ยังไม่มีบันทึก',list).className='note';
+ for(const t of shown){
+  const c=el('article',null,list);c.className='card';
+  el('h3',(t.wish?'💜 ':'📍 ')+t.place,c);
+  el('small',[t.country,t.date,t.cost?(+t.cost).toLocaleString()+' บาท':''].filter(Boolean).join(' · '),c);
+  if(t.photos.length){const p=el('div',null,c);p.className='photos';for(const src of t.photos){const i=el('img',null,p);i.src=src;i.alt=t.place;i.onclick=()=>zoomPhoto(src)}}
+  if(t.feel)el('p','💭 '+t.feel,c);
+  if(t.tips)el('p','🍜 '+t.tips,c);
+  const row=el('div',null,c);row.className='row';
+  el('button','แก้ไข',row).onclick=()=>open(t);
+  if(t.point&&map)el('button','ดูบนแผนที่',row).onclick=()=>{map.flyTo({center:t.point,zoom:9});$('map').scrollIntoView({behavior:'smooth'})};
+  const d=el('button','ลบ',row);d.className='alt';
+  // two taps to delete, because preview windows may block confirm boxes
+  d.onclick=async()=>{
+   if(d.textContent==='ลบ'){d.textContent='แตะอีกครั้งเพื่อลบ';setTimeout(()=>d.textContent='ลบ',3000);return}
+   try{await store.del(t.id);trips=trips.filter(x=>x!==t);render()}catch(e){say('ลบไม่สำเร็จ')}
+  };
+ }
+}
+function previews(){
+ const p=$('previews');p.textContent='';
+ photos.forEach((src,i)=>{const f=el('figure',null,p);el('img',null,f).src=src;const b=el('button','✕',f);b.setAttribute('aria-label','ลบรูป');b.onclick=()=>{photos.splice(i,1);previews()}});
+}
+function open(t,at){
+ editing=t;point=t?t.point:at||(map?map.getCenter().toArray():null);
+ for(const k of ['place','country','date','feel','tips','cost'])$(k).value=t?t[k]:'';
+ $('wish').checked=t?t.wish:false;photos=t?[...t.photos]:[];$('formMsg').textContent='';$('files').value='';
+ previews();$('form').showModal();
+}
+// shrink photos before saving so they fit in storage
+const shrink=file=>new Promise((ok,no)=>{const r=new FileReader();r.onerror=no;r.onload=()=>{const i=new Image();i.onerror=no;i.onload=()=>{const s=Math.min(1,1000/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*s;c.height=i.height*s;c.getContext('2d').drawImage(i,0,0,c.width,c.height);ok(c.toDataURL('image/jpeg',.78))};i.src=r.result};r.readAsDataURL(file)});
+$('files').onchange=async e=>{
+ $('save').disabled=true;$('formMsg').textContent='กำลังเตรียมรูป...';let bad=0;
+ for(const f of [...e.target.files]){if(photos.length>=10)break;try{photos.push(await shrink(f))}catch(x){bad++}}
+ $('formMsg').textContent=bad?`เปิดไม่ได้ ${bad} รูป ลองใช้ JPG หรือ PNG`:'';$('save').disabled=false;previews();e.target.value='';
+};
+$('save').onclick=async()=>{
+ if(!$('place').value.trim()){$('formMsg').textContent='ใส่ชื่อสถานที่ก่อนนะคะ';return}
+ if(!canSave){$('formMsg').textContent='อ่านข้อมูลเดิมไม่ได้ จึงปิดการบันทึกไว้ ลองโหลดหน้าใหม่';return}
+ const t={id:editing?editing.id:Date.now().toString(36),point,photos,wish:$('wish').checked};
+ for(const k of ['place','country','date','feel','tips','cost'])t[k]=$(k).value;
+ try{await store.put(t)}catch(e){$('formMsg').textContent='บันทึกไม่สำเร็จ ลองลดจำนวนรูป';return}
+ trips=trips.filter(x=>x.id!==t.id).concat(t);$('form').close();say('บันทึกแล้ว ✓');render();
+};
+$('cancel').onclick=()=>$('form').close();
+$('view').querySelector('button').onclick=()=>$('view').close();
+$('add').onclick=()=>open(null);
+$('search').oninput=render;
+document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{filter=b.dataset.f;document.querySelectorAll('[data-f]').forEach(x=>x.setAttribute('aria-pressed',x===b));render()});
+$('export').onclick=()=>{
+ const C=window.Capacitor,PL=C&&C.Plugins,txt=JSON.stringify(trips);
+ if(C&&C.isNativePlatform&&C.isNativePlatform()&&PL&&PL.Filesystem&&PL.Share){
+  // in the Android app, save through the share sheet
+  PL.Filesystem.writeFile({path:'travel-backup.json',data:txt,directory:'CACHE',encoding:'utf8'})
+   .then(r=>PL.Share.share({title:'สำรองสมุดเดินทาง',url:r.uri,dialogTitle:'บันทึก/ส่งไฟล์สำรอง'}))
+   .then(()=>say('ส่งออกข้อมูลแล้ว'))
+   .catch(e=>{if(!(e&&/cancel/i.test(String(e.message||e))))say('ส่งออกไม่สำเร็จ')});
+  return;
+ }
+ const a=el('a');a.href=URL.createObjectURL(new Blob([txt],{type:'application/json'}));a.download='travel-backup.json';a.click();
+};
+$('import').onchange=async e=>{
+ const file=e.target.files[0];e.target.value='';if(!file||!canSave)return;
+ try{
+  let n=0;
+  for(const x of JSON.parse(await file.text())){
+   if(typeof x.id!=='string'||typeof x.place!=='string')continue;
+   const t={id:x.id.replace(/[^a-z0-9]/gi,''),wish:!!x.wish,point:Array.isArray(x.point)&&x.point.every(Number.isFinite)?x.point:null,photos:(x.photos||[]).filter(p=>String(p).startsWith('data:image/'))};
+   for(const k of ['place','country','date','feel','tips','cost'])t[k]=String(x[k]||'');
+   await store.put(t);trips=trips.filter(y=>y.id!==t.id).concat(t);n++;
+  }
+  say(`กู้คืนแล้ว ${n} บันทึก`);render();
+ }catch(x){say('ไฟล์สำรองนี้ใช้ไม่ได้');render()}
+};
+if('serviceWorker' in navigator&&!window.Capacitor&&/^https?:$/.test(location.protocol))addEventListener('load',()=>{try{navigator.serviceWorker.register('sw.js')}catch(e){}});
+initMap();
+store.all().then(r=>{trips=r;render()}).catch(()=>{
+ if(window.storage){canSave=false;say('อ่านข้อมูลเดิมไม่ได้ ปิดการบันทึกไว้ก่อน')}else say('เครื่องนี้เก็บข้อมูลถาวรไม่ได้ ใช้ปุ่มสำรองข้อมูลด้วยนะคะ');
+ render();
+});
+</script></body></html>
